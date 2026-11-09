@@ -54,13 +54,13 @@ typedef struct testobj_s *testobj_t;
 static void GC_CALLBACK
 testobj_finalize(void *obj, void *carg)
 {
-  ++*(int *)carg;
+  TEST_ASSERT(carg == NULL || carg == &free_count);
+  ++free_count;
   TEST_ASSERT(((testobj_t)obj)->i == 109);
   ((testobj_t)obj)->i = 110;
 }
 
-static const struct GC_finalizer_closure fclos
-    = { testobj_finalize, &free_count };
+static const struct GC_finalizer_closure fclos = { testobj_finalize };
 
 static testobj_t
 testobj_new(int type)

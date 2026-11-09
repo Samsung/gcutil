@@ -848,63 +848,49 @@ GC_debug_generic_malloc(lb, kind, GC_EXTRAS)
 ### 10.4 How GC_finalized_malloc approaches this (`fnlz_mlc.c`)
 
 `GC_finalized_malloc` is a high-level API built on top of the disclaim API.
-It stores the finalizer closure pointer in the object's first word, and uses
-a flag bit to distinguish free-list fragments.
+In this fork, it returns the allocation base and stores an untagged closure
+pointer in the allocation's last pointer word, after the user payload.
+Allocations contain at least two pointer words. Reclaim and explicit free
+clear the tail slot; only the first word is reserved for the free-list link.
+The disclaim callback skips a NULL tail slot and otherwise calls
+`fc->proc(obj, NULL)`. No interior-pointer displacement is needed.
 
-```c
-/* fnlz_mlc.c:28-58 */
-STATIC int GC_CALLBACK
-GC_finalized_disclaim(void *obj)
-{
-    ptr_t fc_p = *(ptr_t *)obj;
+#### Fork contract: static closures and native resource cleanup
 
-    if ((ADDR(fc_p) & FINALIZER_CLOSURE_FLAG) != 0) {
-        /* flag bit is set -> a real object */
-        const struct GC_finalizer_closure *fc
-            = (struct GC_finalizer_closure *)CPTR_CLEAR_FLAGS(
-                fc_p, FINALIZER_CLOSURE_FLAG);
-        fc->proc((ptr_t *)obj + 1, fc->cd);
-    }
-    /* no flag -> free-list fragment -> ignore */
-    return 0;
-}
+Both `GC_finalized_malloc` and `GC_finalized_atomic_malloc` require:
+
+- A closure with static storage duration, unchanged while allocations refer
+  to it. Stack-allocated and heap-allocated closures are unsupported.
+- A non-NULL callback whose code remains loaded until those allocations
+  have been reclaimed.
+- No callback data: `GC_finalizer_closure` contains only `proc`, and the
+  callback receives NULL as its second argument.
+- A callback that does not depend on other GC objects remaining valid.
+  The object's own native handles can be released, but GC-managed objects
+  referenced by its fields are not preserved for cleanup.
+
+Use a static closure containing only the callback:
+
+```cpp
+constexpr static GC_finalizer_closure cleanup = { clearNativeResources };
+return GC_finalized_malloc(size, &cleanup);
 ```
 
-It also registers an interior pointer so that `GC_base()` can find the base
-from the user pointer:
+Unlike upstream bdwgc, `GC_finalized_kind` uses
+`mark_unconditionally=FALSE`. Scanning the entire payload of a garbage
+object could follow a self-referencing property (`d.self = d`) back to the
+object and keep it alive forever. The callback still runs during reclaim;
+the weaker reachability contract is intentional. The atomic kind has a
+zero-length scan descriptor, so its `mark_unconditionally=TRUE` setting
+does not preserve the closure or payload references either.
 
-```c
-/* fnlz_mlc.c:91 */
-GC_register_displacement_inner(sizeof(ptr_t));
-GC_register_displacement_inner(FINALIZER_CLOSURE_FLAG);
-GC_register_displacement_inner(sizeof(oh) | FINALIZER_CLOSURE_FLAG);
-```
-
-#### Escargot deviation: `GC_finalized_kind` uses `mark_unconditionally=FALSE`
-
-Upstream bdwgc registers `GC_finalized_kind` (the non-atomic one) with
-`mark_unconditionally=TRUE`. This repository's `GC_init_finalized_malloc()`
-changes that to `FALSE` (see §7, "The real danger of misusing
-`mark_from_all=1`: object resurrection").
-
-Reason: every piece of Escargot code that uses `GC_finalized_malloc()`
-(`src/intl/Intl*.cpp`, `src/runtime/Temporal*Object.cpp`) only closes a
-native ICU handle stored inline in its own object from the disclaim
-callback -- none of them has a field that needs to stay valid at disclaim
-time because it references another GC object. Meanwhile, keeping
-`GC_DS_LENGTH` (whole-object conservative scan) + `mark_unconditionally=TRUE`
-means that merely giving one of these JS objects a self-referencing property
-(`d.self = d`) makes it unreclaimable forever -- since this kind has no
-per-field mark proc to gate, the only available defense is to turn the
-feature off entirely. `GC_finalized_ptrfree_kind` (the atomic side,
-`GC_finalized_atomic_malloc`) scans no pointers at all, so it has no such
-risk and is left as `TRUE`.
-
-This change does not affect `GC_finalized_disclaim()`'s behavior -- that
-function only looks at the free-list-fragment flag and always runs
-regardless of the `mark_unconditionally` value.
-
-See F15d in `REBASE_PROGRESS.md` for how to reapply this on a rebase.
+The upstream `tests/disclaim.c` pair test assumes a different contract: it
+allocates closures in the GC heap and reads GC-managed child objects from
+the callback. This fork adapts it to use a static closure and checks child
+objects only while their owner is reachable, not during finalization.
+The separate custom-kind `GC_register_disclaim_proc` API retains its
+`mark_from_all` behavior; these restrictions describe the finalized
+allocation helpers, not all disclaim callbacks.
 
 ---
 

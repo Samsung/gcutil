@@ -54,10 +54,13 @@ GC_API void GC_CALL GC_register_disclaim_proc(int /* `kind` */,
                                               GC_disclaim_proc /* `proc` */,
                                               int /* `mark_from_all` */);
 
-/** The finalizer closure used by `GC_finalized_malloc`. */
+/**
+ * The finalizer closure used by `GC_finalized_malloc` and
+ * `GC_finalized_atomic_malloc`.  The closure must have static storage
+ * duration and remain unchanged while any allocation refers to it.
+ */
 struct GC_finalizer_closure {
   GC_finalization_proc proc;
-  void *cd;
 };
 
 /**
@@ -67,10 +70,21 @@ struct GC_finalizer_closure {
  * `GC_init_finalized_malloc` must be called before using this.
  * The collector will reclaim the object during this collection cycle
  * (thus, `fc->proc()` should not try to resurrect the object).
- * The other objects reachable from `fc->proc()` (including the closure
- * object in case it is a heap-allocated one) will be protected from
- * collection.  Note that `GC_size()` (applied to such allocated object)
- * returns a value slightly bigger than the specified allocation size.
+ *
+ * Unlike upstream bdwgc, this fork requires `fc` to have static storage
+ * duration; stack-allocated and heap-allocated closures are unsupported.
+ * The closure is retained by pointer, not copied, and must remain unchanged
+ * while any allocation refers to it.  `fc->proc` must be non-NULL and its
+ * code must remain loaded until all referring allocations are reclaimed.
+ * There is no callback data field; `fc->proc(obj, NULL)` is invoked.
+ * The finalizer runs with the allocator lock held and may release native
+ * resources stored in the object.  It must not depend on other GC-managed
+ * objects remaining valid, including objects referenced by the payload.
+ * No additional GC reachability is provided for finalization; in particular,
+ * garbage objects are not scanned to preserve their referenced objects.
+ *
+ * Note that `GC_size()` (applied to such allocated object) returns a value
+ * slightly bigger than the specified allocation size.
  * The returned object is at least 8-byte aligned and is its own `GC_base()`.
  * The untagged finalizer closure is stored after the payload in the
  * allocation's last pointer word.
@@ -82,6 +96,11 @@ GC_API GC_ATTR_MALLOC GC_ATTR_ALLOC_SIZE(1) void *GC_CALL
                         const struct GC_finalizer_closure * /* `fc` */)
         GC_ATTR_NONNULL(2);
 
+/**
+ * Like `GC_finalized_malloc`, but the payload is not scanned for pointers.
+ * The same static-closure and finalizer restrictions apply;
+ * neither the payload nor the closure keeps other GC objects alive.
+ */
 GC_API GC_ATTR_MALLOC GC_ATTR_ALLOC_SIZE(1) void *GC_CALL
     GC_finalized_atomic_malloc(size_t /* `size` */,
                                const struct GC_finalizer_closure * /* `fc` */)

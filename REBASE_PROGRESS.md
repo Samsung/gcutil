@@ -1514,6 +1514,28 @@ all interior pointers remain unchanged. Existing compressed scans may already
 reject odd values, so do not infer that registrations 1 and 33 alone explain
 previously observed leaks.
 
+6. **Finalizer contract (`gc_disclaim.h`, `fnlz_mlc.c`):** Keep only
+   `GC_finalization_proc proc` in `GC_finalizer_closure`; remove upstream's
+   `cd` field. Invoke `fc->proc(obj, NULL)`, preserving the existing callback
+   function type but providing no user data. Require immutable closures with
+   static storage duration and non-NULL callbacks whose code remains loaded
+   until all referring allocations have been reclaimed. Heap/stack closures
+   are unsupported. Finalizers may release the object's native resources but
+   must not rely on other GC-managed objects remaining valid. Remove the
+   upstream heap-closure/referenced-object preservation promise from the
+   header and retain F15d's `mark_unconditionally=FALSE` setting. This is a
+   narrower API contract, not a lifetime fix for unsupported heap closures.
+
+7. **Client compatibility and tests:** Change finalized closure initializers
+   from `{ callback, nullptr }` (or `{ callback, NULL }`) to `{ callback }`.
+   Apply this to Starfish, Escargot and Yarr when updating their GCutil pins;
+   rebuild all clients because removing `cd` changes the closure ABI. Do not
+   change `GC_register_finalizer` callback data or custom-kind
+   `GC_register_disclaim_proc` semantics. Adapt `tests/disclaim.c` to static
+   closures with NULL callback arguments and validate GC-managed children
+   only while reachable. Encode `tests/typed.c` cases in static callbacks
+   instead of user data, and update `tests/disclaim_bench.c` accordingly.
+
 ### Verification
 
 Extend the existing `tests/typed.c` suite to cover normal and atomic finalized

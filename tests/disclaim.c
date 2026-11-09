@@ -94,7 +94,7 @@ misc_sizes_dct(void *obj, void *cd)
 static void
 test_misc_sizes(void)
 {
-  static const struct GC_finalizer_closure fc = { misc_sizes_dct, NULL };
+  static const struct GC_finalizer_closure fc = { misc_sizes_dct };
   int i;
   for (i = 1; i <= MAX_LOG_MISC_SIZES; ++i) {
     void *p = GC_finalized_malloc((size_t)1 << i, &fc);
@@ -124,29 +124,19 @@ is_pair(pair_t p)
 }
 
 #define CSUM_SEED 782
-#define PTR_HASH(p) (GC_HIDE_NZ_POINTER(p) >> 4)
 
 static void GC_CALLBACK
 pair_dct(void *obj, void *cd)
 {
   pair_t p = (pair_t)obj;
-  int checksum = CSUM_SEED;
-
-  TEST_ASSERT(cd == (void *)PTR_HASH(p));
-  /* Check that `obj` and its fields are not trashed. */
+  TEST_ASSERT(cd == NULL);
+  /* Only the object itself is valid; GC-managed children may be reclaimed. */
 #ifdef DEBUG_DISCLAIM_DESTRUCT
   printf("Destruct %p: (car= %p, cdr= %p)\n", (void *)p, (void *)p->car,
          (void *)p->cdr);
 #endif
   TEST_ASSERT(GC_base(obj));
   TEST_ASSERT(is_pair(p));
-  TEST_ASSERT(!p->car || is_pair(p->car));
-  TEST_ASSERT(!p->cdr || is_pair(p->cdr));
-  if (p->car)
-    checksum += p->car->checksum;
-  if (p->cdr)
-    checksum += p->cdr->checksum;
-  TEST_ASSERT(p->checksum == checksum);
 
   /* Invalidate it. */
   memset(p->magic, '*', sizeof(p->magic));
@@ -162,14 +152,10 @@ static pair_t
 pair_new(pair_t car, pair_t cdr)
 {
   pair_t p;
-  struct GC_finalizer_closure *pfc
-      = GC_NEW_ATOMIC(struct GC_finalizer_closure);
+  static const struct GC_finalizer_closure fc = { pair_dct };
 
-  CHECK_OUT_OF_MEMORY(pfc);
-  pfc->proc = pair_dct;
-  p = (pair_t)GC_finalized_malloc(sizeof(struct pair_s), pfc);
+  p = (pair_t)GC_finalized_malloc(sizeof(struct pair_s), &fc);
   CHECK_OUT_OF_MEMORY(p);
-  pfc->cd = (void *)PTR_HASH(p);
   TEST_ASSERT(!is_pair(p));
   TEST_ASSERT(is_equal(p, 0, sizeof(struct pair_s)));
   memcpy(p->magic, pair_magic, sizeof(p->magic));

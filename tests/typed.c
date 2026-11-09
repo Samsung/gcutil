@@ -23,14 +23,26 @@
 #  include "gc/gc_mark.h"
 #  include "gc/gc_typed.h"
 
-#  if defined(ESCARGOT_USE_32BIT_IN_64BIT)
-#    include <stdint.h>
-#    ifdef ENABLE_DISCLAIM
-#      include "gc/gc_disclaim.h"
-#    endif
+#  include <stdint.h>
+#  ifdef ENABLE_DISCLAIM
+#    include "gc/gc_disclaim.h"
+#  endif
 
-#    ifdef ENABLE_DISCLAIM
-static void scrub_weak_stack(void);
+#  if defined(ESCARGOT_USE_32BIT_IN_64BIT) || defined(ENABLE_DISCLAIM)
+#    if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#    endif
+static void
+scrub_weak_stack(void)
+{
+  volatile GC_word pad[4096];
+  size_t i;
+  for (i = 0; i < 4096; ++i)
+    pad[i] = 0;
+}
+#  endif
+
+#  ifdef ENABLE_DISCLAIM
 
 static const size_t finalized_sizes[] = { 0, 1, 7, 8, 15, 16, 17, 2048,
                                          4096, 65536 };
@@ -39,13 +51,11 @@ static const size_t finalized_sizes[] = { 0, 1, 7, 8, 15, 16, 17, 2048,
 #      define FINALIZED_REPETITIONS 32
 static unsigned finalized_counts[2][FINALIZED_SIZE_COUNT];
 static unsigned finalized_freed_count;
-static struct GC_finalizer_closure finalized_closures[2][FINALIZED_SIZE_COUNT];
 
-static void GC_CALLBACK
-finalized_payload_check(void *obj, void *cd)
+static void
+finalized_payload_check(void *obj, size_t kind, size_t index)
 {
-  size_t id = (size_t)(uintptr_t)cd;
-  size_t kind = id % 2, index = id / 2, i;
+  size_t i;
   const unsigned char *bytes = (const unsigned char *)obj;
 
   TEST_ASSERT(GC_base(obj) == obj);
@@ -53,6 +63,59 @@ finalized_payload_check(void *obj, void *cd)
     TEST_ASSERT(bytes[i] == 0x5a);
   TEST_ASSERT(++finalized_counts[kind][index] <= FINALIZED_REPETITIONS);
 }
+
+/* Encode each case in its callback; finalized closures have no user data. */
+#    define DEFINE_FINALIZED_CHECK(kind, index)                           \
+      static void GC_CALLBACK finalized_check_##kind##_##index(void *obj, \
+                                                               void *cd)  \
+      {                                                                   \
+        TEST_ASSERT(cd == NULL);                                          \
+        finalized_payload_check(obj, kind, index);                        \
+      }
+DEFINE_FINALIZED_CHECK(0, 0)
+DEFINE_FINALIZED_CHECK(0, 1)
+DEFINE_FINALIZED_CHECK(0, 2)
+DEFINE_FINALIZED_CHECK(0, 3)
+DEFINE_FINALIZED_CHECK(0, 4)
+DEFINE_FINALIZED_CHECK(0, 5)
+DEFINE_FINALIZED_CHECK(0, 6)
+DEFINE_FINALIZED_CHECK(0, 7)
+DEFINE_FINALIZED_CHECK(0, 8)
+DEFINE_FINALIZED_CHECK(0, 9)
+DEFINE_FINALIZED_CHECK(1, 0)
+DEFINE_FINALIZED_CHECK(1, 1)
+DEFINE_FINALIZED_CHECK(1, 2)
+DEFINE_FINALIZED_CHECK(1, 3)
+DEFINE_FINALIZED_CHECK(1, 4)
+DEFINE_FINALIZED_CHECK(1, 5)
+DEFINE_FINALIZED_CHECK(1, 6)
+DEFINE_FINALIZED_CHECK(1, 7)
+DEFINE_FINALIZED_CHECK(1, 8)
+DEFINE_FINALIZED_CHECK(1, 9)
+#    undef DEFINE_FINALIZED_CHECK
+
+static const struct GC_finalizer_closure
+    finalized_closures[2][FINALIZED_SIZE_COUNT]
+    = { { { finalized_check_0_0 },
+          { finalized_check_0_1 },
+          { finalized_check_0_2 },
+          { finalized_check_0_3 },
+          { finalized_check_0_4 },
+          { finalized_check_0_5 },
+          { finalized_check_0_6 },
+          { finalized_check_0_7 },
+          { finalized_check_0_8 },
+          { finalized_check_0_9 } },
+        { { finalized_check_1_0 },
+          { finalized_check_1_1 },
+          { finalized_check_1_2 },
+          { finalized_check_1_3 },
+          { finalized_check_1_4 },
+          { finalized_check_1_5 },
+          { finalized_check_1_6 },
+          { finalized_check_1_7 },
+          { finalized_check_1_8 },
+          { finalized_check_1_9 } } };
 
 static void GC_CALLBACK
 finalized_freed_check(void *obj, void *cd)
@@ -68,15 +131,12 @@ __attribute__((noinline))
 static void
 allocate_finalized_payloads(void)
 {
-  static const struct GC_finalizer_closure freed = { finalized_freed_check,
-                                                    NULL };
+  static const struct GC_finalizer_closure freed = { finalized_freed_check };
   size_t kind, index, repeat;
 
   for (kind = 0; kind < 2; ++kind) {
     for (index = 0; index < FINALIZED_SIZE_COUNT; ++index) {
-      struct GC_finalizer_closure *fc = &finalized_closures[kind][index];
-      fc->proc = finalized_payload_check;
-      fc->cd = (void *)(uintptr_t)(index * 2 + kind);
+      const struct GC_finalizer_closure *fc = &finalized_closures[kind][index];
       for (repeat = 0; repeat < FINALIZED_REPETITIONS; ++repeat) {
         size_t size = finalized_sizes[index];
         void *obj = kind ? GC_finalized_atomic_malloc(size, fc)
@@ -114,8 +174,9 @@ test_finalized_payloads(void)
     for (index = 0; index < FINALIZED_SIZE_COUNT; ++index)
       TEST_ASSERT(finalized_counts[kind][index] > 0);
 }
-#    endif /* ENABLE_DISCLAIM */
+#  endif /* ENABLE_DISCLAIM */
 
+#  if defined(ESCARGOT_USE_32BIT_IN_64BIT)
 static uint32_t
 new_compressed_target(void)
 {
@@ -135,18 +196,6 @@ register_compressed_weak_target(uint32_t *link)
   *link = (uint32_t)(uintptr_t)target;
   TEST_ASSERT(GC_general_register_disappearing_link_compressed(
       link, GC_base(target)) == GC_SUCCESS);
-}
-
-#    if defined(__GNUC__) || defined(__clang__)
-__attribute__((noinline))
-#    endif
-static void
-scrub_weak_stack(void)
-{
-  volatile GC_word pad[4096];
-  size_t i;
-  for (i = 0; i < 4096; ++i)
-    pad[i] = 0;
 }
 
 static void
@@ -701,9 +750,9 @@ main(void)
   test_compressed_range();
   test_compressed_bitmap();
   test_compressed_weak_link();
-#    ifdef ENABLE_DISCLAIM
+#  endif
+#  ifdef ENABLE_DISCLAIM
   test_finalized_payloads();
-#    endif
 #  endif
 
   printf("SUCCEEDED\n");
