@@ -8,6 +8,7 @@ from pathlib import Path
 import resource
 import signal
 import sys
+import time
 
 
 def next_key():
@@ -25,6 +26,18 @@ def descriptors():
         except FileNotFoundError:
             pass  # The descriptor used by iterdir() has already been closed.
     return result
+
+
+def check_threads(expected):
+    # Linux can still list a joined monitor in /proc while the kernel
+    # finishes its exit. Require the original set before loading again.
+    tasks = Path("/proc/self/task")
+    deadline = time.monotonic() + 1
+    current = set(tasks.iterdir())
+    while current > expected and time.monotonic() < deadline:
+        time.sleep(0.001)
+        current = set(tasks.iterdir())
+    assert current == expected, f"unexpected thread set: {current ^ expected}"
 
 
 path = str(Path(sys.argv[1]).resolve())
@@ -58,5 +71,5 @@ for cycle in range(40):
     assert path not in Path("/proc/self/maps").read_text(), "DSO still mapped"
     assert next_key() == initial_key, "native TLS key leaked"
     assert descriptors() == initial_fds, "file descriptor leaked"
-    assert set(Path("/proc/self/task").iterdir()) == initial_threads, "thread leaked"
+    check_threads(initial_threads)
 print("PASS: 40 collector unload/reload cycles; VDB modes:", sorted(vdb_modes))

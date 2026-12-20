@@ -1717,6 +1717,50 @@ GC_EXTERN MAY_THREAD_LOCAL struct obj_kind {
 #endif
 
 /*
+ * Static TLS is reserved for every host thread.  Only threads that start
+ * an isolated collector need page maps, root storage and a header index.
+ * Keep the allocation fast path and pre-init configuration in GC_arrays.
+ */
+#if defined(GC_THREAD_ISOLATE) && defined(ESCARGOT_USE_32BIT_IN_64BIT)
+#  define GC_COMPACT_THREAD_STATE
+#endif
+
+struct _GC_mark_tables {
+#ifndef GC_DISABLE_INCREMENTAL
+  /* Pages that were dirty at last `GC_read_dirty()` call. */
+#  define GC_grungy_pages GC_mark_tables._grungy_pages
+  page_hash_table _grungy_pages;
+
+  /* Pages dirtied since last `GC_read_dirty()` call. */
+#  define GC_dirty_pages GC_mark_tables._dirty_pages
+#  ifdef MPROTECT_VDB
+  volatile
+#  endif
+      page_hash_table _dirty_pages;
+#endif
+
+#if (defined(CHECKSUMS) && (defined(GWW_VDB) || defined(SOFT_VDB))) \
+    || defined(PROC_VDB)
+  /* A table to indicate the pages ever dirtied. */
+#  define GC_written_pages GC_mark_tables._written_pages
+  page_hash_table _written_pages;
+#endif
+
+#define GC_static_roots GC_mark_tables._static_roots
+  struct roots _static_roots[MAX_ROOT_SETS];
+
+  /*
+   * The block header index.  Each entry points to a `bottom_index` entity.
+   * On a 32-bit machine, it points to the index for a set of the high-order
+   * bits equal to the index.  For longer addresses, we hash the high-order
+   * bits to compute the index in `GC_top_index`, and each entry points to
+   * a hash chain.  The last entry in each chain is `GC_all_nils`.
+   */
+#define GC_top_index GC_mark_tables._top_index
+  bottom_index *_top_index[TOP_SZ];
+};
+
+/*
  * Lists of all heap blocks and free lists as well as other random data
  * structures that should not be scanned by the collector.  These are
  * grouped together in a structure so that they can be easily skipped by
@@ -2629,7 +2673,12 @@ struct _GC_arrays {
    * (plus `EXTRA_BYTES`).  Should be accessed with the allocator lock held.
    */
 #define GC_size_map GC_arrays._size_map
+#ifdef GC_COMPACT_THREAD_STATE
+  /* Store granule counts, not byte offsets. */
+  unsigned short _size_map[MAXOBJBYTES + 1];
+#else
   size_t _size_map[MAXOBJBYTES + 1];
+#endif
 
 #ifndef MARK_BIT_PER_OBJ
   /*
@@ -2653,24 +2702,12 @@ struct _GC_arrays {
 #define GC_valid_offsets GC_arrays._valid_offsets
   char _valid_offsets[VALID_OFFSET_SZ];
 
-#ifndef GC_DISABLE_INCREMENTAL
-  /* Pages that were dirty at last `GC_read_dirty()` call. */
-#  define GC_grungy_pages GC_arrays._grungy_pages
-  page_hash_table _grungy_pages;
-
-  /* Pages dirtied since last `GC_read_dirty()` call. */
-#  define GC_dirty_pages GC_arrays._dirty_pages
-#  ifdef MPROTECT_VDB
-  volatile
-#  endif
-      page_hash_table _dirty_pages;
-#endif
-
-#if (defined(CHECKSUMS) && (defined(GWW_VDB) || defined(SOFT_VDB))) \
-    || defined(PROC_VDB)
-  /* A table to indicate the pages ever dirtied. */
-#  define GC_written_pages GC_arrays._written_pages
-  page_hash_table _written_pages;
+#ifdef GC_COMPACT_THREAD_STATE
+  struct _GC_mark_tables *_mark_tables;
+#  define GC_mark_tables (*GC_arrays._mark_tables)
+#else
+  struct _GC_mark_tables _mark_tables;
+#  define GC_mark_tables GC_arrays._mark_tables
 #endif
 
   /* Heap segments potentially containing client objects. */
@@ -2695,22 +2732,9 @@ struct _GC_arrays {
   word _heap_lengths[MAX_HEAP_SECTS];
 #endif
 
-#define GC_static_roots GC_arrays._static_roots
-  struct roots _static_roots[MAX_ROOT_SETS];
-
   /* Array of exclusions, ascending address order. */
 #define GC_excl_table GC_arrays._excl_table
   struct exclusion _excl_table[MAX_EXCLUSIONS];
-
-  /*
-   * The block header index.  Each entry points to a `bottom_index` entity.
-   * On a 32-bit machine, it points to the index for a set of the high-order
-   * bits equal to the index.  For longer addresses, we hash the high-order
-   * bits to compute the index in `GC_top_index`, and each entry points to
-   * a hash chain.  The last entry in each chain is `GC_all_nils`.
-   */
-#define GC_top_index GC_arrays._top_index
-  bottom_index *_top_index[TOP_SZ];
 
 #if defined(DYNAMIC_LOADING) && !defined(ANY_MSWIN) \
     && !defined(USE_PROC_FOR_LIBRARIES) && defined(HAVE_DL_ITERATE_PHDR)
