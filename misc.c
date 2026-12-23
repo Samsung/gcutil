@@ -262,6 +262,9 @@ GC_init_size_map(void)
 {
   size_t i = 1;
 
+#ifdef GC_COMPACT_THREAD_STATE
+  GC_STATIC_ASSERT(MAXOBJGRANULES <= USHRT_MAX);
+#endif
   /* Map size 0 to something bigger; this avoids problems at lower levels. */
   GC_size_map[0] = 1;
 
@@ -1800,6 +1803,16 @@ GC_init(void)
   GC_STATIC_ASSERT(sizeof(struct hblk) == HBLKSIZE);
 #ifndef THREADS
   GC_ASSERT(!HOTTER_THAN(GC_stackbottom, GC_approx_sp()));
+#endif
+#ifdef GC_COMPACT_THREAD_STATE
+  /* Reserve these before registering roots or enabling write barriers.
+   * GC_release_cage releases the scratch area after the VDB is stopped.
+   */
+  GC_arrays._mark_tables = (struct _GC_mark_tables *)GC_scratch_alloc(
+      sizeof(struct _GC_mark_tables));
+  if (UNLIKELY(GC_arrays._mark_tables == NULL))
+    ABORT("Insufficient memory for GC mark tables");
+  BZERO(&GC_mark_tables, sizeof(GC_mark_tables));
 #endif
   GC_init_headers();
 #ifdef SEARCH_FOR_DATA_START

@@ -4795,15 +4795,12 @@ typedef struct {
 } uffdwp_monitor_ctx;
 
 /*
- * Write end of the shutdown pipe for the current thread's monitor thread,
- * or -1 if no monitor thread is running.  Closing it wakes the monitor
- * thread's `poll()` (see `uffdwp_monitor_thread()`) with `POLLHUP`; this
- * cannot be done by closing `uffdwp_fd` directly instead, since a blocked
- * `read()` on `userfaultfd` is not woken by another thread closing the
- * same descriptor (the kernel keeps the underlying file alive until the
- * blocked syscall itself releases its reference).
+ * Signal the monitor through a pipe.  Closing the userfaultfd itself
+ * would not wake a blocked read.  Retain the read end's number for
+ * child cleanup only; the monitor owns it in the originating process.
  */
 static MAY_THREAD_LOCAL int uffdwp_stop_wfd = -1;
+static MAY_THREAD_LOCAL int uffdwp_stop_rfd = -1;
 static MAY_THREAD_LOCAL pthread_t uffdwp_monitor_tid;
 
 /* Open the `userfaultfd` file descriptor. */
@@ -4896,7 +4893,7 @@ uffdwp_monitor_thread(void *arg)
 
     /*
      * Wait for either a write-protect fault event or a shutdown request
-     * (the owning thread closing its end of the stop pipe, see
+     * (the owning thread signaling its end of the stop pipe, see
      * `GC_dirty_deinit()`); `stop_fd` is checked first below so a pending
      * shutdown is not missed even if `fd` also happens to be readable.
      */
@@ -4974,13 +4971,23 @@ uffdwp_monitor_thread(void *arg)
   return NULL;
 }
 
-#  ifdef CAN_HANDLE_FORK
+#  if defined(GC_THREAD_ISOLATE) && !defined(CAN_HANDLE_FORK) \
+      && !defined(NO_HANDLE_FORK) && !defined(HAVE_NO_FORK)
+#    define ISOLATE_UFFDWP_FORK
+#  endif
+
+#  if defined(CAN_HANDLE_FORK) || defined(ISOLATE_UFFDWP_FORK)
+#    ifdef CAN_HANDLE_FORK
 GC_INNER void
 GC_dirty_update_child(void)
+#    else
+static void
+uffdwp_after_fork(void)
+#    endif
 {
   GC_ASSERT(I_HOLD_LOCK());
   if (-1 == uffdwp_fd) {
-    /* The GC incremental mode is off. */
+    /* This thread did not use userfaultfd. */
     return;
   }
   /*
@@ -4991,23 +4998,34 @@ GC_dirty_update_child(void)
    * kernel when closing the file descriptor.
    */
   close(uffdwp_fd);
-  /*
-   * The monitor thread itself does not survive `fork()` (only the calling
-   * thread does), so nothing will ever close its inherited copy of the
-   * `userfaultfd` descriptor above or of the stop pipe's read end; only
-   * the write end is reachable here (via TLS), so that is all that can be
-   * closed on this side.
-   */
+  /* Only the calling thread survives fork.  Close both copies of the
+   * monitor pipe in the child without waking the parent's monitor. */
+  if (uffdwp_stop_rfd != -1) {
+    close(uffdwp_stop_rfd);
+    uffdwp_stop_rfd = -1;
+  }
   if (uffdwp_stop_wfd != -1) {
     close(uffdwp_stop_wfd);
     uffdwp_stop_wfd = -1;
   }
-  /* TODO: Re-enable incremental mode in child. */
+  /* The child cannot track further writes with the parent's monitor. */
   GC_uffdwp_registered_sects = 0;
   uffdwp_fd = -1;
   GC_incremental = FALSE;
 }
-#  endif /* CAN_HANDLE_FORK */
+#  endif
+
+#  ifdef ISOLATE_UFFDWP_FORK
+/* Isolated collectors do not build the GC_PTHREADS fork handlers.
+ * Register once per library, even if many isolated heaps come and go. */
+static pthread_once_t uffdwp_fork_once = PTHREAD_ONCE_INIT;
+static int uffdwp_fork_status;
+static void
+uffdwp_install_fork_handler(void)
+{
+  uffdwp_fork_status = pthread_atfork(NULL, NULL, uffdwp_after_fork);
+}
+#  endif
 
 #  ifdef MPROTECT_VDB
 static GC_bool
@@ -5029,6 +5047,11 @@ GC_dirty_init(void)
         "Running on old kernel lacking userfaultfd proper support\n");
     return FALSE;
   }
+#  endif
+#  ifdef ISOLATE_UFFDWP_FORK
+  if (pthread_once(&uffdwp_fork_once, uffdwp_install_fork_handler) != 0
+      || uffdwp_fork_status != 0)
+    return FALSE;
 #  endif
   if (!uffdwp_dirty_open_files())
     return FALSE;
@@ -5075,6 +5098,7 @@ GC_dirty_init(void)
       uffdwp_fd = -1;
       return FALSE;
     }
+    uffdwp_stop_rfd = stop_pipe[0];
     uffdwp_stop_wfd = stop_pipe[1];
   }
   return TRUE; /*< success */
@@ -5096,16 +5120,18 @@ uffdwp_dirty_deinit(void)
     return;
   }
   GC_ASSERT(uffdwp_stop_wfd != -1);
-  /*
-   * Closing the write end wakes the monitor thread's `poll()` with
-   * `POLLHUP` on the read end; the monitor thread closes both `fd` and
-   * `stop_fd` itself once it observes this (see `uffdwp_monitor_thread()`),
-   * so this thread must not close `uffdwp_fd` here.
-   */
+  /* Another isolate may have forked while this monitor was running.
+   * Signal it explicitly: closing this copy alone cannot cause POLLHUP
+   * until the child closes its copy.  The pipe has no prior writers. */
+  while (write(uffdwp_stop_wfd, "x", 1) < 0) {
+    if (errno != EINTR)
+      ABORT("failed to signal userfaultfd monitor thread");
+  }
   close(uffdwp_stop_wfd);
   /* dlclose must not unmap code or dirty pages still used by this thread. */
   if (pthread_join(uffdwp_monitor_tid, NULL) != 0)
     ABORT("failed to join userfaultfd monitor thread");
+  uffdwp_stop_rfd = -1;
   uffdwp_stop_wfd = -1;
   uffdwp_fd = -1;
 }

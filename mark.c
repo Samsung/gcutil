@@ -383,14 +383,20 @@ GC_initiate_gc(void)
 STATIC void GC_do_parallel_mark(void);
 #endif
 
+/*
+ * Read the scan cursor inside the non-inlined block walkers.  Otherwise
+ * GC_mark_some can leave the previous block address in a callee-saved
+ * register when the walk ends.  GC_push_roots would then mark the first
+ * object in that block from the collector's own saved registers.
+ */
 #ifdef GC_DISABLE_INCREMENTAL
-#  define GC_push_next_marked_dirty(h) GC_push_next_marked(h)
+#  define GC_push_next_marked_dirty() GC_push_next_marked()
 #else
-STATIC struct hblk *GC_push_next_marked_dirty(struct hblk *h);
+STATIC struct hblk *GC_push_next_marked_dirty(void);
 #endif /* !GC_DISABLE_INCREMENTAL */
 
-STATIC struct hblk *GC_push_next_marked(struct hblk *h);
-STATIC struct hblk *GC_push_next_marked_uncollectable(struct hblk *h);
+STATIC struct hblk *GC_push_next_marked(void);
+STATIC struct hblk *GC_push_next_marked_uncollectable(void);
 
 static void alloc_mark_stack(size_t);
 
@@ -456,7 +462,7 @@ GC_mark_some(ptr_t cold_gc_frame)
       GC_mark_stack_too_small = TRUE;
       MARK_FROM_MARK_STACK();
     } else {
-      GC_scan_ptr = GC_push_next_marked_dirty(GC_scan_ptr);
+      GC_scan_ptr = GC_push_next_marked_dirty();
 #ifndef GC_DISABLE_INCREMENTAL
       if (NULL == GC_scan_ptr) {
         GC_COND_LOG_PRINTF("Marked from %lu dirty pages\n",
@@ -480,7 +486,7 @@ GC_mark_some(ptr_t cold_gc_frame)
 #endif
       MARK_FROM_MARK_STACK();
     } else {
-      GC_scan_ptr = GC_push_next_marked_uncollectable(GC_scan_ptr);
+      GC_scan_ptr = GC_push_next_marked_uncollectable();
       push_roots_and_advance(TRUE, cold_gc_frame);
     }
     GC_ASSERT(GC_mark_state == MS_PUSH_UNCOLLECTABLE
@@ -555,7 +561,7 @@ GC_mark_some(ptr_t cold_gc_frame)
       }
       GC_mark_state = MS_PARTIALLY_INVALID;
     }
-    GC_scan_ptr = GC_push_next_marked(GC_scan_ptr);
+    GC_scan_ptr = GC_push_next_marked();
     if (GC_mark_state == MS_PARTIALLY_INVALID)
       push_roots_and_advance(TRUE, cold_gc_frame);
     GC_ASSERT(GC_mark_state == MS_ROOTS_PUSHED
@@ -2382,9 +2388,11 @@ GC_block_was_dirty(const struct hblk *h, const hdr *hhdr)
  * Similar to `GC_push_marked`, but skip over unallocated blocks and
  * return address of next plausible block.
  */
+GC_ATTR_NOINLINE
 STATIC struct hblk *
-GC_push_next_marked(struct hblk *h)
+GC_push_next_marked(void)
 {
+  struct hblk *h = GC_scan_ptr;
   const hdr *hhdr = HDR(h);
 
   if (UNLIKELY(IS_FORWARDING_ADDR_OR_NIL(hhdr) || HBLK_IS_FREE(hhdr))) {
@@ -2404,9 +2412,11 @@ GC_push_next_marked(struct hblk *h)
 
 #ifndef GC_DISABLE_INCREMENTAL
 /* Identical to `GC_push_next_marked`, but mark only from dirty pages. */
+GC_ATTR_NOINLINE
 STATIC struct hblk *
-GC_push_next_marked_dirty(struct hblk *h)
+GC_push_next_marked_dirty(void)
 {
+  struct hblk *h = GC_scan_ptr;
   const hdr *hhdr;
 
   GC_ASSERT(I_HOLD_LOCK());
@@ -2454,9 +2464,11 @@ GC_push_next_marked_dirty(struct hblk *h)
  * Needed since we do not clear marks for such pages, even for full
  * collections.
  */
+GC_ATTR_NOINLINE
 STATIC struct hblk *
-GC_push_next_marked_uncollectable(struct hblk *h)
+GC_push_next_marked_uncollectable(void)
 {
+  struct hblk *h = GC_scan_ptr;
   const hdr *hhdr = HDR(h);
 
   for (;;) {
