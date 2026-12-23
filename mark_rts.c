@@ -948,6 +948,12 @@ GC_register_mark_stack_func(GC_mark_stack_func func)
   GC_mark_stack_func_proc = func;
 }
 
+GC_API GC_mark_stack_func GC_CALL
+GC_get_mark_stack_func(void)
+{
+  return GC_mark_stack_func_proc;
+}
+
 GC_API void GC_CALL
 GC_custom_push_regs_and_stack(GC_custom_push_proc fn, void *client_data,
                               const struct GC_stack_base *sb,

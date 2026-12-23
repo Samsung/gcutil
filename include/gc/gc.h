@@ -971,6 +971,13 @@ typedef void(GC_CALLBACK *GC_mark_stack_func)(void);
 GC_API void GC_CALL GC_register_mark_stack_func(GC_mark_stack_func func);
 
 /**
+ * Return the scanner installed with GC_register_mark_stack_func(), or
+ * NULL for the default scanner.  Like registration, this does not
+ * acquire the allocator lock.
+ */
+GC_API GC_mark_stack_func GC_CALL GC_get_mark_stack_func(void);
+
+/**
  * Add a displacement to the set of those considered valid by the
  * collector.  `GC_register_displacement(offset)` means that if `p` was
  * returned by `GC_malloc()`, then `(char *)p + offset` will be
